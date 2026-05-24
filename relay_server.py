@@ -1,63 +1,68 @@
 """WebSocket relay for 莲心 shoulder device.
 
-One PC + one ESP32 connect here. Messages are forwarded between them.
-Designed for Render free tier.
+PC + ESP32 connect here. Messages forwarded between them.
+Supports HTTP health checks (for Render).
 """
 import asyncio
 import json
 import os
-import sys
 
-try:
-    import websockets
-except ImportError:
-    print("pip install websockets")
-    sys.exit(1)
+from aiohttp import web
 
-# Each role keeps at most one active connection
 pc_conn = None
 esp_conn = None
 
 
-async def handler(ws):
+async def handler(request):
+    """Handle both WebSocket and HTTP health checks."""
+    ws = web.WebSocketResponse(max_msg_size=2**24)
+    if ws.can_prepare(request):
+        return await ws_handler(request, ws)
+
+    # Health check for Render
+    return web.Response(text="OK")
+
+
+async def ws_handler(request, ws):
     global pc_conn, esp_conn
 
     role = None
     try:
-        # First message must be identity: "PC" or "ESP32"
-        msg = await asyncio.wait_for(ws.recv(), timeout=15)
-        msg = msg.decode() if isinstance(msg, bytes) else msg
+        await ws.prepare(request)
 
-        if msg == "PC":
+        # First message must be identity
+        msg = await asyncio.wait_for(ws.receive(), timeout=15)
+        if msg.type != web.WSMsgType.TEXT:
+            return ws
+
+        identity = msg.data.strip()
+        if identity == "PC":
             role = "PC"
             pc_conn = ws
-        elif msg == "ESP32":
+        elif identity == "ESP32":
             role = "ESP32"
             esp_conn = ws
         else:
-            await ws.close(1008, "invalid identity")
-            return
+            return ws
 
         print(f"[{role}] connected")
-        await ws.send(f"WELCOME:{role}")
+        await ws.send_str(f"WELCOME:{role}")
 
-        # Forward messages between PC and ESP32
-        async for raw in ws:
-            msg = raw if isinstance(raw, bytes) else (
-                raw.encode() if isinstance(raw, str) else raw
-            )
+        async for msg in ws:
+            target = esp_conn if role == "PC" else pc_conn
+            if target is None or target.closed:
+                continue
 
-            if role == "PC" and esp_conn is not None:
-                await esp_conn.send(msg)
-            elif role == "ESP32" and pc_conn is not None:
-                await pc_conn.send(msg)
+            if msg.type == web.WSMsgType.TEXT:
+                await target.send_str(msg.data)
+            elif msg.type == web.WSMsgType.BINARY:
+                await target.send_bytes(msg.data)
 
     except asyncio.TimeoutError:
         print(f"[?] timeout waiting for identity")
-    except websockets.exceptions.ConnectionClosed:
-        pass
     except Exception as e:
-        print(f"[{role or '?'}] error: {e}")
+        if role:
+            print(f"[{role}] error: {e}")
     finally:
         if role == "PC" and pc_conn == ws:
             pc_conn = None
@@ -66,21 +71,12 @@ async def handler(ws):
             esp_conn = None
             print("[ESP32] disconnected")
 
-
-async def main():
-    port = int(os.environ.get("PORT", 8765))
-    print(f"Relay starting on port {port}")
-    async with websockets.serve(
-        handler,
-        "0.0.0.0",
-        port,
-        ping_interval=25,
-        ping_timeout=10,
-        max_size=2**24,  # 16MB for photo
-    ):
-        print("Relay ready")
-        await asyncio.Future()
+    return ws
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    port = int(os.environ.get("PORT", 8765))
+    print(f"Relay starting on port {port}")
+    app = web.Application()
+    app.router.add_get("/", handler)
+    web.run_app(app, port=port)
